@@ -1,6 +1,6 @@
 ## Interface: 16001
 ## Title: StatLabPlus
 ## Notes: Session-based character statistic research
-## Version: 0.2.0-prototype
+## Version: 0.2.1-prototype
 ## SavedVariables: StatLabPlusDB
 StatLabPlus.lua
