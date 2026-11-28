@@ -42,6 +42,47 @@ local function first(r)
 end
 local unitAPIs={"UnitLevel","UnitRace","UnitClass","UnitArmor","UnitAttackPower","UnitRangedAttackPower","UnitDamage","UnitRangedDamage","UnitAttackSpeed","UnitDefense","UnitHealthMax","UnitPowerMax","UnitPowerType","UnitHPPerStamina"}
 local scalarAPIs={"GetCritChance","GetRangedCritChance","GetDodgeChance","GetParryChance","GetBlockChance","GetShieldBlock","GetHitModifier","GetSpellHitModifier","GetSpellBonusHealing","GetManaRegen","GetPowerRegen","GetCritChanceFromAgility","GetSpellCritChanceFromIntellect","GetShapeshiftForm","GetCombatRatingBonus","GetNumTalentTabs","GetNumSkillLines"}
+-- Capture stable, readable aura fields only; never persist secret values.
+local function auraValue(value)
+    if type(issecretvalue)=="function" and issecretvalue(value) then
+        return {status="restricted"}
+    end
+    local kind=type(value)
+    if kind=="number" or kind=="string" or kind=="boolean" then return value end
+    return {status=kind}
+end
+local function collectAuras()
+    local result={}
+    local fn=C_UnitAuras and C_UnitAuras.GetAuraDataByIndex
+    for _,filter in ipairs({"HELPFUL","HARMFUL"}) do
+        local group={status="ok",entries={}}
+        result[filter]=group
+        if type(fn)~="function" then
+            group.status="missing"
+        else
+            for i=1,256 do
+                local ok,aura=pcall(fn,"player",i,filter)
+                if not ok then group.status="error"; break end
+                if type(issecretvalue)=="function" and issecretvalue(aura) then
+                    group.status="restricted"; break
+                end
+                if aura==nil then break end
+                local readable,entry=pcall(function()
+                    local record={}
+                    for _,field in ipairs({"spellId","name","applications","sourceUnit","dispelName","isFromPlayerOrPlayerPet","charges"}) do
+                        record[field]=auraValue(aura[field])
+                    end
+                    return record
+                end)
+                if not readable then group.status="error"; break end
+                group.entries[#group.entries+1]=entry
+                if i==256 then group.status="limit" end
+            end
+            table.sort(group.entries,function(a,b) return key(a)<key(b) end)
+        end
+    end
+    return result
+end
 local function collect()
     local s={stats={},equipment={},talents={},auras={},skills={}}
     local a=s.stats
@@ -66,15 +107,8 @@ local function collect()
         for i=1,math.min(count,100) do tab.entries[i]=probe("GetTalentInfo",t,i) end
         s.talents[t]=tab
     end
-    s.auraAPI=type(UnitBuff)=="function" and "UnitBuff" or "missing"
-    for i=1,40 do
-        local r=probe("UnitBuff","player",i)
-        if r.status~="ok" or not r.values or type(r.values[1])~="string" then
-            s.auraEnd=r
-            break
-        end
-        s.auras[i]=r
-    end
+    s.auraAPI="C_UnitAuras.GetAuraDataByIndex"
+    s.auras=collectAuras()
     local count=first(a.GetNumSkillLines) or 0
     for i=1,math.min(count,200) do s.skills[i]=probe("GetSkillLineInfo",i) end
     return s
