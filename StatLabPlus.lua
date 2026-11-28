@@ -2,12 +2,16 @@ local addon = ...
 local frame = CreateFrame("Frame")
 local db, session, pending, lastKey
 local paused = false
+local active = false
+local generation = 0
+local missing = {}
 local MAX = 2000
 local unpack = unpack or table.unpack
 local function pack(...) return { n = select("#", ...), ... } end
 local function probe(name, ...)
+    if missing[name] then return {status="missing"} end
     local fn = _G[name]
-    if type(fn) ~= "function" then return {status="missing"} end
+    if type(fn) ~= "function" then missing[name]=true; return {status="missing"} end
     local r = pack(pcall(fn, ...))
     if not r[1] then return {status="error"} end
     local out = {status="ok", n=r.n-1, values={}}
@@ -77,7 +81,7 @@ local function collect()
 end
 local function now() return time() end
 local function capture(reason,force)
-    if not session or paused then return end
+    if not session or not active or IsInGroup() or InCombatLockdown() then return end
     if #session.snapshots>=MAX then
         if not session.full then print("StatLabPlus: session limit reached; /slp new to continue.") end
         session.full=true
@@ -96,46 +100,66 @@ local function start()
     session={started=now(),build=probe("GetBuildInfo"),character=probe("UnitName","player"),realm=probe("GetRealmName"),snapshots={}}
     db.sessions[#db.sessions+1]=session
     lastKey=nil
-    paused=false
     capture("session_start",true)
 end
-local function queue(event)
-    if paused or not session then return end
-    if pending then pending.reasons[event]=true; pending.delay=0.5; return end
-    pending={delay=0.5,reasons={[event]=true}}
-end
-frame:SetScript("OnUpdate",function(_,elapsed)
-    if not pending then return end
-    pending.delay=pending.delay-elapsed
-    if pending.delay>0 then return end
-    local reasons={}
-    for r in pairs(pending.reasons) do reasons[#reasons+1]=r end
-    table.sort(reasons)
+local collectionEvents={"PLAYER_EQUIPMENT_CHANGED","PLAYER_LEVEL_UP","PLAYER_TALENT_UPDATE","CHARACTER_POINTS_CHANGED","SKILL_LINES_CHANGED","UPDATE_SHAPESHIFT_FORM","PLAYER_REGEN_ENABLED","UNIT_PET"}
+local function cancel()
+    generation=generation+1
     pending=nil
-    capture(table.concat(reasons,","))
-end)
+end
+local function queue(event)
+    if not active or not session or InCombatLockdown() then return end
+    if pending then pending[event]=true; return end
+    pending={[event]=true}
+    local token=generation
+    C_Timer.After(0.5,function()
+        if token~=generation or not pending then return end
+        local reasons={}
+        for reason in pairs(pending) do reasons[#reasons+1]=reason end
+        pending=nil
+        table.sort(reasons)
+        capture(table.concat(reasons,","))
+    end)
+end
+local function refresh()
+    local eligible=not paused and not IsInGroup()
+    if eligible==active then return end
+    active=eligible
+    cancel()
+    for _,event in ipairs(collectionEvents) do
+        if active then pcall(frame.RegisterEvent,frame,event)
+        else frame:UnregisterEvent(event) end
+    end
+    if active then queue("resume") end
+end
 frame:SetScript("OnEvent",function(_,event,arg)
     if event=="ADDON_LOADED" and arg==addon then
         StatLabPlusDB=StatLabPlusDB or {schema=1,sessions={}}
         db=StatLabPlusDB
+        paused=db.paused==true
     elseif event=="PLAYER_LOGIN" and db then
         start()
+        refresh()
     elseif event=="PLAYER_LOGOUT" and session then
         session.ended=now()
-    elseif event:sub(1,5)=="UNIT_" and arg~="player" then
+    elseif event=="GROUP_ROSTER_UPDATE" or event=="PLAYER_ENTERING_WORLD" then
+        if db and session then refresh() end
+    elseif event=="UNIT_PET" and arg~="player" then
         return
     else queue(event) end
 end)
-local events={"ADDON_LOADED","PLAYER_LOGIN","PLAYER_LOGOUT","PLAYER_EQUIPMENT_CHANGED","PLAYER_LEVEL_UP","UNIT_STATS","UNIT_AURA","UNIT_ATTACK_POWER","UNIT_RANGED_ATTACK_POWER","UNIT_DAMAGE","UNIT_RANGEDDAMAGE","UNIT_RESISTANCES","UNIT_MAXHEALTH","UNIT_MAXPOWER","PLAYER_TALENT_UPDATE","CHARACTER_POINTS_CHANGED","SKILL_LINES_CHANGED","UPDATE_SHAPESHIFT_FORM","PLAYER_REGEN_ENABLED","PLAYER_ENTERING_WORLD","COMBAT_RATING_UPDATE"}
-for _,e in ipairs(events) do pcall(frame.RegisterEvent,frame,e) end
+for _,event in ipairs({"ADDON_LOADED","PLAYER_LOGIN","PLAYER_LOGOUT","GROUP_ROSTER_UPDATE","PLAYER_ENTERING_WORLD"}) do
+    frame:RegisterEvent(event)
+end
 SLASH_STATLABPLUS1="/slp"
 SlashCmdList.STATLABPLUS=function(msg)
     msg=msg:lower():match("^%s*(.-)%s*$")
     if not session then return end
     if msg=="snap" or msg=="scan" then capture(msg,true)
-    elseif msg=="pause" then paused=not paused; pending=nil; if not paused then capture("resume",true) end
-    elseif msg=="new" then session.ended=now(); pending=nil; start()
+    elseif msg=="pause" then paused=not paused; db.paused=paused; refresh()
+    elseif msg=="new" then session.ended=now(); cancel(); start()
     elseif msg=="export" then print("StatLabPlus: /reload then upload WTF/Account/<account>/SavedVariables/StatLabPlus.lua")
     end
-    print("StatLabPlus: "..(paused and "paused" or "recording").."; "..#session.snapshots.." snapshots; "..#db.sessions.." sessions. Commands: snap, scan, pause, new, export.")
+    local status=paused and "disabled" or (active and "recording" or "group suspended")
+    print("StatLabPlus: "..status.."; "..#session.snapshots.." snapshots; "..#db.sessions.." sessions. Commands: snap, scan, pause, new, export.")
 end
