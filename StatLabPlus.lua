@@ -6,7 +6,8 @@ local active = false
 local generation = 0
 local missing = {}
 local MAX = 2000
-local unpack = unpack or table.unpack
+local VERSION = "0.2.2-prototype"
+local indexes = {}
 local function pack(...) return { n = select("#", ...), ... } end
 local function probe(name, ...)
     if missing[name] then return {status="missing"} end
@@ -28,7 +29,10 @@ local function probe(name, ...)
     return out
 end
 local function key(v)
-    if type(v)~="table" then return type(v)..":"..tostring(v) end
+    if type(v)~="table" then
+        local value = type(v)=="number" and string.format("%.17g",v) or tostring(v)
+        return type(v)..":"..#value..":"..value
+    end
     local ks={}
     for k in pairs(v) do ks[#ks+1]=k end
     table.sort(ks,function(a,b) return tostring(a)<tostring(b) end)
@@ -113,7 +117,30 @@ local function collect()
     for i=1,math.min(count,200) do s.skills[i]=probe("GetSkillLineInfo",i) end
     return s
 end
+-- Intern complete immutable payloads; old inline snapshots remain readable.
+local function intern(kind, value)
+    local pool=db.definitions[kind]
+    local index=indexes[kind]
+    local fingerprint=key(value)
+    local id=index[fingerprint]
+    if not id then
+        id=#pool+1
+        pool[id]=value
+        index[fingerprint]=id
+    end
+    return id
+end
 local function now() return time() end
+local function status()
+    return paused and "disabled" or (IsInGroup() and "group suspended" or "recording")
+end
+local function recordStatus()
+    local state=status()
+    local entries=session.transitions
+    if #entries==0 or entries[#entries].state~=state then
+        entries[#entries+1]={time=now(),state=state}
+    end
+end
 local function capture(reason,force)
     if not session or not active or IsInGroup() or InCombatLockdown() then return end
     if #session.snapshots>=MAX then
@@ -125,15 +152,20 @@ local function capture(reason,force)
     local k=key(s)
     if not force and k==lastKey then return end
     lastKey=k
+    s.equipmentRef=intern("equipment",s.equipment)
+    s.auraRef=intern("auras",s.auras)
+    s.equipment=nil
+    s.auras=nil
     s.time=now()
     s.reason=reason
     session.snapshots[#session.snapshots+1]=s
     session.lastTime=s.time
 end
 local function start()
-    session={started=now(),build=probe("GetBuildInfo"),character=probe("UnitName","player"),realm=probe("GetRealmName"),snapshots={}}
+    session={version=VERSION,snapshotSchema=2,transitions={},started=now(),build=probe("GetBuildInfo"),character=probe("UnitName","player"),realm=probe("GetRealmName"),snapshots={}}
     db.sessions[#db.sessions+1]=session
     lastKey=nil
+    recordStatus()
     capture("session_start",true)
 end
 local collectionEvents={"PLAYER_EQUIPMENT_CHANGED","PLAYER_LEVEL_UP","PLAYER_TALENT_UPDATE","CHARACTER_POINTS_CHANGED","SKILL_LINES_CHANGED","UPDATE_SHAPESHIFT_FORM","PLAYER_REGEN_ENABLED","UNIT_PET"}
@@ -157,6 +189,7 @@ local function queue(event)
 end
 local function refresh()
     local eligible=not paused and not IsInGroup()
+    recordStatus()
     if eligible==active then return end
     active=eligible
     cancel()
@@ -170,6 +203,14 @@ frame:SetScript("OnEvent",function(_,event,arg)
     if event=="ADDON_LOADED" and arg==addon then
         StatLabPlusDB=StatLabPlusDB or {schema=1,sessions={}}
         db=StatLabPlusDB
+        db.definitions=db.definitions or {}
+        for _,kind in ipairs({"equipment","auras"}) do
+            local pool=db.definitions[kind] or {}
+            db.definitions[kind]=pool
+            indexes[kind]={}
+            for id,value in ipairs(pool) do indexes[kind][key(value)]=id end
+        end
+        db.schema=2
         paused=db.paused==true
     elseif event=="PLAYER_LOGIN" and db then
         start()
@@ -194,6 +235,5 @@ SlashCmdList.STATLABPLUS=function(msg)
     elseif msg=="new" then session.ended=now(); cancel(); start()
     elseif msg=="export" then print("StatLabPlus: /reload then upload WTF/Account/<account>/SavedVariables/StatLabPlus.lua")
     end
-    local status=paused and "disabled" or (active and "recording" or "group suspended")
-    print("StatLabPlus: "..status.."; "..#session.snapshots.." snapshots; "..#db.sessions.." sessions. Commands: snap, scan, pause, new, export.")
+    print("StatLabPlus "..VERSION..": "..status().."; "..#session.snapshots.." snapshots; "..#db.sessions.." sessions. Commands: snap, scan, pause, new, export.")
 end
