@@ -8,11 +8,16 @@ local missing = {}
 local MAX = 2000
 local VERSION = "0.3.0-prototype"
 local indexes = {}
+local cached = {}
+local dirty = true
+local itemDirty = true
+local skillDirty = true
+local registered = {}
 local function pack(...) return { n = select("#", ...), ... } end
 local function probe(name, ...)
     if missing[name] then return nil end
     local fn = _G[name]
-    if type(fn) ~= "function" then missing[name]=true; session.capabilities[name]="missing"; return nil end
+    if type(fn) ~= "function" then missing[name]=true; if session then session.capabilities[name]="missing" end; return nil end
     local r = pack(pcall(fn, ...))
     if not r[1] then return {status="error"} end
     local out = {status="ok", n=r.n-1, values={}}
@@ -51,7 +56,7 @@ local function auraValue(value)
     if kind=="number" or kind=="string" or kind=="boolean" then return value end
     return {status=kind}
 end
-local function collectAuras()
+local function collectAuras(unit)
     local result={}
     local fn=C_UnitAuras and C_UnitAuras.GetAuraDataByIndex
     for _,filter in ipairs({"HELPFUL","HARMFUL"}) do
@@ -61,7 +66,7 @@ local function collectAuras()
             group.status="missing"
         else
             for i=1,256 do
-                local ok,aura=pcall(fn,"player",i,filter)
+                local ok,aura=pcall(fn,unit,i,filter)
                 if not ok then group.status="error"; break end
                 if type(issecretvalue)=="function" and issecretvalue(aura) then
                     group.status="restricted"; break
@@ -90,6 +95,8 @@ local function collect()
     for _,n in ipairs(scalarAPIs) do a[n]=probe(n) end
     a.UnitDefenseSkill=probe("UnitDefenseSkill","player")
     a.UnitRangedAttack=probe("UnitRangedAttack","player")
+    a.GetHealthRegen=probe("GetHealthRegen")
+    a.GetExpertise=probe("GetExpertise")
     for i=1,5 do
         a["UnitStat:"..i]=probe("UnitStat","player",i)
     end
@@ -98,17 +105,35 @@ local function collect()
         a["GetSpellCritChance:"..i]=probe("GetSpellCritChance",i)
         if i<=6 then a["UnitResistance:"..i]=probe("UnitResistance","player",i) end
     end
+    if itemDirty or not cached.equipment then
     for i=1,19 do
         s.equipment[i]={id=probe("GetInventoryItemID","player",i),link=probe("GetInventoryItemLink","player",i)}
     end
-    s.talents=ns.Talents()
-    s.skills=ns.Skills()
-    s.passives=ns.Passives()
     for _,item in ipairs(s.equipment) do
         item.properties=ns.Item(item.link and item.link.values and item.link.values[1])
     end
+    cached.equipment=s.equipment
+    itemDirty=false
+    session.metrics.equipmentScans=session.metrics.equipmentScans+1
+    end
+    if dirty or not cached.talents then
+        cached.talents=ns.Talents()
+        cached.passives=ns.Passives()
+        dirty=false
+        session.metrics.configurationScans=session.metrics.configurationScans+1
+    end
+    if skillDirty or not cached.skills then
+        cached.skills=ns.Skills()
+        skillDirty=false
+    end
+    s.equipment=cached.equipment
+    s.talents=cached.talents
+    s.passives=cached.passives
+    s.skills=cached.skills
+    s.pet=ns.Pet()
+    if s.pet.status=="present" then s.pet.auras=collectAuras("pet") end
     s.auraAPI="C_UnitAuras.GetAuraDataByIndex"
-    s.auras=collectAuras()
+    s.auras=collectAuras("player")
     return s
 end
 -- Intern complete immutable payloads; old inline snapshots remain readable.
@@ -142,9 +167,14 @@ local function capture(reason,force)
         session.full=true
         return
     end
+    local started=debugprofilestop and debugprofilestop()
+    session.metrics.attempts=session.metrics.attempts+1
     local s=collect()
+    s.petRef=intern("pets",s.pet)
+    s.pet=nil
     local k=key(s)
-    if not force and k==lastKey then return end
+    if started then session.metrics.totalMs=session.metrics.totalMs+debugprofilestop()-started end
+    if not force and k==lastKey then session.metrics.duplicates=session.metrics.duplicates+1; return end
     lastKey=k
     s.talentRef=intern("talents",s.talents)
     s.passiveRef=intern("passives",s.passives)
@@ -162,10 +192,14 @@ local function capture(reason,force)
     session.lastTime=s.time
 end
 local function start()
-    session={version=VERSION,capabilities={},snapshotSchema=3,transitions={},started=now(),build=probe("GetBuildInfo"),character=probe("UnitName","player"),realm=probe("GetRealmName"),snapshots={}}
+    session={version=VERSION,capabilities={},metrics={attempts=0,duplicates=0,totalMs=0,equipmentScans=0,configurationScans=0},snapshotSchema=3,transitions={},started=now(),build=probe("GetBuildInfo"),character=probe("UnitName","player"),realm=probe("GetRealmName"),snapshots={}}
     db.sessions[#db.sessions+1]=session
     lastKey=nil
     missing={}
+    cached={}
+    dirty=true
+    itemDirty=true
+    skillDirty=true
     recordStatus()
     capture("session_start",true)
 end
@@ -175,7 +209,11 @@ local function cancel()
     pending=nil
 end
 local function queue(event)
-    if not active or not session or InCombatLockdown() then return end
+    if not active or not session then return end
+    if event=="PLAYER_EQUIPMENT_CHANGED" or event=="GET_ITEM_INFO_RECEIVED" then itemDirty=true end
+    if event=="PLAYER_LEVEL_UP" or event=="SPELLS_CHANGED" or event=="TRAIT_CONFIG_UPDATED" or event=="PLAYER_TALENT_UPDATE" or event=="CHARACTER_POINTS_CHANGED" then dirty=true end
+    if event=="SKILL_LINES_CHANGED" or event=="PLAYER_LEVEL_UP" or event=="PLAYER_REGEN_ENABLED" or event=="PLAYER_EQUIPMENT_CHANGED" then skillDirty=true end
+    if InCombatLockdown() then return end
     if pending then pending[event]=true; return end
     pending={[event]=true}
     local token=generation
@@ -195,17 +233,20 @@ local function refresh()
     active=eligible
     cancel()
     for _,event in ipairs(collectionEvents) do
-        if active then pcall(frame.RegisterEvent,frame,event)
-        else frame:UnregisterEvent(event) end
+        if active then
+            local ok=pcall(frame.RegisterEvent,frame,event)
+            registered[event]=ok
+            if not ok then session.capabilities["event:"..event]="unavailable" end
+        elseif registered[event] then frame:UnregisterEvent(event); registered[event]=nil end
     end
-    if active then queue("resume") end
+    if active then dirty=true; itemDirty=true; skillDirty=true; queue("resume") end
 end
 frame:SetScript("OnEvent",function(_,event,arg)
     if event=="ADDON_LOADED" and arg==addon then
         StatLabPlusDB=StatLabPlusDB or {schema=1,sessions={}}
         db=StatLabPlusDB
         db.definitions=db.definitions or {}
-        for _,kind in ipairs({"equipment","auras","talents","passives","skills"}) do
+        for _,kind in ipairs({"equipment","auras","talents","passives","skills","pets"}) do
             local pool=db.definitions[kind] or {}
             db.definitions[kind]=pool
             indexes[kind]={}
@@ -231,7 +272,7 @@ SLASH_STATLABPLUS1="/slp"
 SlashCmdList.STATLABPLUS=function(msg)
     msg=msg:lower():match("^%s*(.-)%s*$")
     if not session then return end
-    if msg=="snap" or msg=="scan" then capture(msg,true)
+    if msg=="snap" or msg=="scan" then dirty=true; itemDirty=true; skillDirty=true; capture(msg,true)
     elseif msg=="pause" then paused=not paused; db.paused=paused; refresh()
     elseif msg=="new" then session.ended=now(); cancel(); start()
     elseif msg=="export" then print("StatLabPlus: /reload then upload WTF/Account/<account>/SavedVariables/StatLabPlus.lua")
