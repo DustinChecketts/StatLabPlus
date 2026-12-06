@@ -1,4 +1,4 @@
-local addon = ...
+local addon, ns = ...
 local frame = CreateFrame("Frame")
 local db, session, pending, lastKey
 local paused = false
@@ -6,13 +6,13 @@ local active = false
 local generation = 0
 local missing = {}
 local MAX = 2000
-local VERSION = "0.2.2-prototype"
+local VERSION = "0.3.0-prototype"
 local indexes = {}
 local function pack(...) return { n = select("#", ...), ... } end
 local function probe(name, ...)
-    if missing[name] then return {status="missing"} end
+    if missing[name] then return nil end
     local fn = _G[name]
-    if type(fn) ~= "function" then missing[name]=true; return {status="missing"} end
+    if type(fn) ~= "function" then missing[name]=true; session.capabilities[name]="missing"; return nil end
     local r = pack(pcall(fn, ...))
     if not r[1] then return {status="error"} end
     local out = {status="ok", n=r.n-1, values={}}
@@ -40,12 +40,8 @@ local function key(v)
     for _,k in ipairs(ks) do s[#s+1]=key(k).."="..key(v[k]) end
     return "{"..table.concat(s,";").."}"
 end
-local function first(r)
-    local v=r.values and r.values[1]
-    if type(v)=="number" then return v end
-end
-local unitAPIs={"UnitLevel","UnitRace","UnitClass","UnitArmor","UnitAttackPower","UnitRangedAttackPower","UnitDamage","UnitRangedDamage","UnitAttackSpeed","UnitDefense","UnitHealthMax","UnitPowerMax","UnitPowerType","UnitHPPerStamina"}
-local scalarAPIs={"GetCritChance","GetRangedCritChance","GetDodgeChance","GetParryChance","GetBlockChance","GetShieldBlock","GetHitModifier","GetSpellHitModifier","GetSpellBonusHealing","GetManaRegen","GetPowerRegen","GetCritChanceFromAgility","GetSpellCritChanceFromIntellect","GetShapeshiftForm","GetCombatRatingBonus","GetNumTalentTabs","GetNumSkillLines"}
+local unitAPIs={"UnitLevel","UnitRace","UnitClass","UnitArmor","UnitAttackPower","UnitRangedAttackPower","UnitDamage","UnitRangedDamage","UnitAttackSpeed","UnitHealthMax","UnitPowerMax","UnitPowerType","UnitHPPerStamina"}
+local scalarAPIs={"GetCritChance","GetRangedCritChance","GetDodgeChance","GetParryChance","GetBlockChance","GetShieldBlock","GetHitModifier","GetSpellHitModifier","GetSpellBonusHealing","GetManaRegen","GetPowerRegen","GetShapeshiftForm"}
 -- Capture stable, readable aura fields only; never persist secret values.
 local function auraValue(value)
     if type(issecretvalue)=="function" and issecretvalue(value) then
@@ -92,29 +88,27 @@ local function collect()
     local a=s.stats
     for _,n in ipairs(unitAPIs) do a[n]=probe(n,"player") end
     for _,n in ipairs(scalarAPIs) do a[n]=probe(n) end
+    a.UnitDefenseSkill=probe("UnitDefenseSkill","player")
+    a.UnitRangedAttack=probe("UnitRangedAttack","player")
     for i=1,5 do
         a["UnitStat:"..i]=probe("UnitStat","player",i)
-        a["GetAttackPowerForStat:"..i]=probe("GetAttackPowerForStat",i)
     end
     for i=1,7 do
         a["GetSpellBonusDamage:"..i]=probe("GetSpellBonusDamage",i)
         a["GetSpellCritChance:"..i]=probe("GetSpellCritChance",i)
-        a["UnitResistance:"..i]=probe("UnitResistance","player",i)
+        if i<=6 then a["UnitResistance:"..i]=probe("UnitResistance","player",i) end
     end
     for i=1,19 do
         s.equipment[i]={id=probe("GetInventoryItemID","player",i),link=probe("GetInventoryItemLink","player",i)}
     end
-    local tabs=first(a.GetNumTalentTabs) or 0
-    for t=1,math.min(tabs,10) do
-        local tab={info=probe("GetTalentTabInfo",t),entries={}}
-        local count=first(probe("GetNumTalents",t)) or 0
-        for i=1,math.min(count,100) do tab.entries[i]=probe("GetTalentInfo",t,i) end
-        s.talents[t]=tab
+    s.talents=ns.Talents()
+    s.skills=ns.Skills()
+    s.passives=ns.Passives()
+    for _,item in ipairs(s.equipment) do
+        item.properties=ns.Item(item.link and item.link.values and item.link.values[1])
     end
     s.auraAPI="C_UnitAuras.GetAuraDataByIndex"
     s.auras=collectAuras()
-    local count=first(a.GetNumSkillLines) or 0
-    for i=1,math.min(count,200) do s.skills[i]=probe("GetSkillLineInfo",i) end
     return s
 end
 -- Intern complete immutable payloads; old inline snapshots remain readable.
@@ -152,6 +146,12 @@ local function capture(reason,force)
     local k=key(s)
     if not force and k==lastKey then return end
     lastKey=k
+    s.talentRef=intern("talents",s.talents)
+    s.passiveRef=intern("passives",s.passives)
+    s.skillRef=intern("skills",s.skills)
+    s.talents=nil
+    s.passives=nil
+    s.skills=nil
     s.equipmentRef=intern("equipment",s.equipment)
     s.auraRef=intern("auras",s.auras)
     s.equipment=nil
@@ -162,13 +162,14 @@ local function capture(reason,force)
     session.lastTime=s.time
 end
 local function start()
-    session={version=VERSION,snapshotSchema=2,transitions={},started=now(),build=probe("GetBuildInfo"),character=probe("UnitName","player"),realm=probe("GetRealmName"),snapshots={}}
+    session={version=VERSION,capabilities={},snapshotSchema=3,transitions={},started=now(),build=probe("GetBuildInfo"),character=probe("UnitName","player"),realm=probe("GetRealmName"),snapshots={}}
     db.sessions[#db.sessions+1]=session
     lastKey=nil
+    missing={}
     recordStatus()
     capture("session_start",true)
 end
-local collectionEvents={"PLAYER_EQUIPMENT_CHANGED","PLAYER_LEVEL_UP","PLAYER_TALENT_UPDATE","CHARACTER_POINTS_CHANGED","SKILL_LINES_CHANGED","UPDATE_SHAPESHIFT_FORM","PLAYER_REGEN_ENABLED","UNIT_PET"}
+local collectionEvents={"PLAYER_EQUIPMENT_CHANGED","PLAYER_LEVEL_UP","PLAYER_TALENT_UPDATE","CHARACTER_POINTS_CHANGED","SKILL_LINES_CHANGED","UPDATE_SHAPESHIFT_FORM","PLAYER_REGEN_ENABLED","UNIT_PET","TRAIT_CONFIG_UPDATED","SPELLS_CHANGED","GET_ITEM_INFO_RECEIVED"}
 local function cancel()
     generation=generation+1
     pending=nil
@@ -204,13 +205,13 @@ frame:SetScript("OnEvent",function(_,event,arg)
         StatLabPlusDB=StatLabPlusDB or {schema=1,sessions={}}
         db=StatLabPlusDB
         db.definitions=db.definitions or {}
-        for _,kind in ipairs({"equipment","auras"}) do
+        for _,kind in ipairs({"equipment","auras","talents","passives","skills"}) do
             local pool=db.definitions[kind] or {}
             db.definitions[kind]=pool
             indexes[kind]={}
             for id,value in ipairs(pool) do indexes[kind][key(value)]=id end
         end
-        db.schema=2
+        db.schema=3
         paused=db.paused==true
     elseif event=="PLAYER_LOGIN" and db then
         start()
