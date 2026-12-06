@@ -34,17 +34,19 @@ local function numeric(v) return type(v)=="number" end
 function ns.Item(link)
     if type(link)~="string" then return {status="empty_or_unavailable"} end
     return {
-        info=read(C_Item and C_Item.GetItemInfo,link),
-        stats=read(C_Item and C_Item.GetItemStats,link),
+        info=read((C_Item and C_Item.GetItemInfo) or GetItemInfo,link),
+        stats=read((C_Item and C_Item.GetItemStats) or GetItemStats,link),
         detailedLevel=read(C_Item and C_Item.GetDetailedItemLevelInfo,link),
     }
 end
 function ns.Talents()
     local out={status="unavailable",nodes={}}
-    if not C_Traits or not C_SpecializationInfo then return out end
-    local group=value(read(C_SpecializationInfo.GetActiveSpecGroup))
-    if not numeric(group) then return out end
-    local config=value(read(C_SpecializationInfo.GetCombatConfigIDForSpecGroup,group))
+    if not C_Traits then return out end
+    local group=value(read((C_SpecializationInfo and C_SpecializationInfo.GetActiveSpecGroup) or GetActiveSpecGroup))
+    local config=value(read(C_ClassTalents and C_ClassTalents.GetActiveConfigID))
+    if not numeric(config) and numeric(group) then
+        config=value(read(C_SpecializationInfo and C_SpecializationInfo.GetCombatConfigIDForSpecGroup,group))
+    end
     if not numeric(config) then return out end
     out.configID=config
     local info=value(read(C_Traits.GetConfigInfo,config))
@@ -107,5 +109,17 @@ function ns.Passives()
             end
         else out.status="partial" end
     end
+    return out
+end
+
+function ns.Pet()
+    local exists=value(read(UnitExists,"pet"))
+    if exists~=true then return {status=exists==false and "absent" or "unavailable"} end
+    local out={status="present",stats={}}
+    for _,name in ipairs({"UnitName","UnitGUID","UnitCreatureFamily","UnitLevel","UnitHealthMax","UnitPowerMax","UnitPowerType","UnitArmor","UnitAttackPower","UnitDamage","UnitAttackSpeed","UnitHPPerStamina"}) do
+        out.stats[name]=read(_G[name],"pet")
+    end
+    for i=1,5 do out.stats["UnitStat:"..i]=read(UnitStat,"pet",i) end
+    for i=1,6 do out.stats["UnitResistance:"..i]=read(UnitResistance,"pet",i) end
     return out
 end
