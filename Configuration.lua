@@ -123,3 +123,42 @@ function ns.Pet()
     for i=1,6 do out.stats["UnitResistance:"..i]=read(UnitResistance,"pet",i) end
     return out
 end
+
+-- Archive readable spell metadata, not remaining cooldowns or current charges.
+function ns.Spellbook(bank)
+    local out={status="unavailable",entries={}}
+    if not C_SpellBook or not Enum or not Enum.SpellBookSpellBank then return out end
+    local book=Enum.SpellBookSpellBank[bank]
+    if book==nil then return out end
+    local function add(slot)
+        local info=value(read(C_SpellBook.GetSpellBookItemInfo,slot,book))
+        if type(info)~="table" or info.status then out.status="partial"; return end
+        local entry={slot=slot,info=info}
+        local id=info.spellID
+        if numeric(id) and C_Spell then
+            entry.description=read(C_Spell.GetSpellDescription,id)
+            entry.spellInfo=read(C_Spell.GetSpellInfo,id)
+            entry.cost=read(C_Spell.GetSpellPowerCost,id)
+            entry.baseCooldown=read(GetSpellBaseCooldown,id)
+        end
+        out.entries[#out.entries+1]=entry
+    end
+    if bank=="Pet" then
+        local count=value(read(C_SpellBook.HasPetSpells))
+        if not numeric(count) then return out end
+        out.status=count>500 and "partial" or "ok"
+        for slot=1,math.min(count,500) do add(slot) end
+    else
+        local count=value(read(C_SpellBook.GetNumSpellBookSkillLines))
+        if not numeric(count) then return out end
+        out.status=count>100 and "partial" or "ok"
+        for i=1,math.min(count,100) do
+            local line=value(read(C_SpellBook.GetSpellBookSkillLineInfo,i))
+            if type(line)=="table" and numeric(line.itemIndexOffset) and numeric(line.numSpellBookItems) then
+                if line.numSpellBookItems>500 then out.status="partial" end
+                for j=1,math.min(line.numSpellBookItems,500) do add(line.itemIndexOffset+j) end
+            else out.status="partial" end
+        end
+    end
+    return out
+end
