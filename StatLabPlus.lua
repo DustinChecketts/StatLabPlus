@@ -161,16 +161,15 @@ local function recordStatus()
     end
 end
 local function archiveSpellbooks()
-    local day=date("!%Y-%m-%d")
-    local character=key({session.character,session.realm})
+    session.spellbooks=session.spellbooks or {}
     local pet=probe("UnitGUID","pet")
     local petID=pet and pet.values and pet.values[1]
     local function archive(bank, identity)
-        local id=key({day,character,bank,identity})
-        if db.spellbookDays[id] then return end
+        local id=key({bank,identity})
+        if session.spellbooks[id] then return end
         local book=ns.Spellbook(bank)
         local ref=intern("spellbooks",book)
-        db.spellbookDays[id]={day=day,time=now(),character=session.character,realm=session.realm,build=session.build,bank=bank,identity=identity,ref=ref,status=book.status}
+        session.spellbooks[id]={time=now(),bank=bank,identity=identity,ref=ref,status=book.status}
     end
     archive("Player","player")
     if type(petID)=="string" then archive("Pet",petID) end
@@ -262,7 +261,6 @@ frame:SetScript("OnEvent",function(_,event,arg)
         StatLabPlusDB=StatLabPlusDB or {schema=1,sessions={}}
         db=StatLabPlusDB
         db.definitions=db.definitions or {}
-        db.spellbookDays=db.spellbookDays or {}
         for _,kind in ipairs({"equipment","auras","talents","passives","skills","pets","spellbooks"}) do
             local pool=db.definitions[kind] or {}
             db.definitions[kind]=pool
