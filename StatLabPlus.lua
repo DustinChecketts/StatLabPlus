@@ -6,7 +6,7 @@ local active = false
 local generation = 0
 local missing = {}
 local MAX = 2000
-local VERSION = "0.3.0-prototype"
+local VERSION = "0.3.1-prototype"
 local indexes = {}
 local cached = {}
 local dirty = true
@@ -94,7 +94,6 @@ local function collect()
     for _,n in ipairs(unitAPIs) do a[n]=probe(n,"player") end
     for _,n in ipairs(scalarAPIs) do a[n]=probe(n) end
     a.UnitDefenseSkill=probe("UnitDefenseSkill","player")
-    a.UnitRangedAttack=probe("UnitRangedAttack","player")
     a.GetHealthRegen=probe("GetHealthRegen")
     a.GetExpertise=probe("GetExpertise")
     for i=1,5 do
@@ -137,7 +136,10 @@ local function collect()
     return s
 end
 -- Intern complete immutable payloads; old inline snapshots remain readable.
+local lastIntern={}
 local function intern(kind, value)
+    local previous=lastIntern[kind]
+    if previous and previous.value==value then return previous.id end
     local pool=db.definitions[kind]
     local index=indexes[kind]
     local fingerprint=key(value)
@@ -147,6 +149,7 @@ local function intern(kind, value)
         pool[id]=value
         index[fingerprint]=id
     end
+    lastIntern[kind]={value=value,id=id}
     return id
 end
 local function now() return time() end
@@ -187,10 +190,6 @@ local function capture(reason,force)
     local s=collect()
     s.petRef=intern("pets",s.pet)
     s.pet=nil
-    local k=key(s)
-    if started then session.metrics.totalMs=session.metrics.totalMs+debugprofilestop()-started end
-    if not force and k==lastKey then session.metrics.duplicates=session.metrics.duplicates+1; return end
-    lastKey=k
     s.talentRef=intern("talents",s.talents)
     s.passiveRef=intern("passives",s.passives)
     s.skillRef=intern("skills",s.skills)
@@ -201,8 +200,13 @@ local function capture(reason,force)
     s.auraRef=intern("auras",s.auras)
     s.equipment=nil
     s.auras=nil
+    local k=key(s)
+    if started then session.metrics.totalMs=session.metrics.totalMs+debugprofilestop()-started end
+    if not force and k==lastKey then session.metrics.duplicates=session.metrics.duplicates+1; return end
+    lastKey=k
     s.time=now()
     s.reason=reason
+    if not session.baseline then session.baseline={time=s.time,snapshot=1} end
     session.snapshots[#session.snapshots+1]=s
     session.lastTime=s.time
 end
@@ -223,7 +227,14 @@ local function cancel()
     generation=generation+1
     pending=nil
 end
-local function queue(event)
+local function queue(event,arg)
+    if event=="GET_ITEM_INFO_RECEIVED" and cached.equipment then
+        local relevant=false
+        for _,item in ipairs(cached.equipment) do
+            if item.id and item.id.values and item.id.values[1]==arg then relevant=true; break end
+        end
+        if not relevant then return end
+    end
     if not active or not session then return end
     if event=="PLAYER_EQUIPMENT_CHANGED" or event=="GET_ITEM_INFO_RECEIVED" then itemDirty=true end
     if event=="PLAYER_LEVEL_UP" or event=="SPELLS_CHANGED" or event=="TRAIT_CONFIG_UPDATED" or event=="PLAYER_TALENT_UPDATE" or event=="CHARACTER_POINTS_CHANGED" then dirty=true end
@@ -278,7 +289,7 @@ frame:SetScript("OnEvent",function(_,event,arg)
         if db and session then refresh() end
     elseif event=="UNIT_PET" and arg~="player" then
         return
-    else queue(event) end
+    else queue(event,arg) end
 end)
 for _,event in ipairs({"ADDON_LOADED","PLAYER_LOGIN","PLAYER_LOGOUT","GROUP_ROSTER_UPDATE","PLAYER_ENTERING_WORLD"}) do
     frame:RegisterEvent(event)
