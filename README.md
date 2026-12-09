@@ -1,4 +1,4 @@
-# StatLabPlus — 0.3.0-prototype
+# StatLabPlus — 0.3.1-prototype
 
 Passive account-wide character power research. Group membership suspends collection; solo instances remain eligible. No full scans during combat lockdown, no polling. /slp pause persists across logins.
 
@@ -10,3 +10,7 @@ Back up SavedVariables. Install prototype ZIP as StatLabPlus. Log in solo, /slp,
 
 ## Limitations
 Modern API collectors require client verification. Collapsed weapon skill headers may hide entries; no UI mutation. Legacy allocations excluded. Item effects, base weapon damage/speed, ammunition, complete character sheet parity, numerical aura effects and pet abilities remain incomplete. Combat outcomes not collected. No automated validation claimed.
+
+## 0.3.1 collection refinement
+
+First stored snapshot is explicitly identified as the session baseline. Stable cached configuration tables reuse their interned references; duplicate comparison uses normalized references. Item information events unrelated to equipped item IDs are ignored. Removed unavailable UnitRangedAttack probe. Collection timing now includes final definition interning but excludes persistence. Spellbooks remain once per session per player/pet GUID. No formula-based suppression until independent validation. Existing schema and historical data retained.
